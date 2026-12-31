@@ -681,3 +681,222 @@
   global.BeatDSP = api;
 })(typeof window !== 'undefined' ? window : globalThis);
 
+
+/* Monophonic melody tracking: decimate to 16 kHz, run YIN (pitchfinder) frame by
+   frame, then segment the pitch track into notes. Designed to be dropped into
+   dsp.js and to use the bundled window.Pitchfinder. */
+(function (global) {
+  'use strict';
+
+  var TARGET_SR = 16000;
+
+  /* simple anti-aliased decimation: moving average then take every Nth sample */
+  function decimate(x, sr) {
+    var factor = Math.max(1, Math.round(sr / TARGET_SR));
+    if (factor === 1) return { data: x, rate: sr };
+    var n = Math.floor(x.length / factor);
+    var out = new Float32Array(n);
+    for (var i = 0; i < n; i++) {
+      var s = 0;
+      for (var k = 0; k < factor; k++) s += x[i * factor + k];
+      out[i] = s / factor;
+    }
+    return { data: out, rate: sr / factor };
+  }
+
+  function median(arr) {
+    if (!arr.length) return 0;
+    var a = arr.slice().sort(function (p, q) { return p - q; });
+    var m = a.length >> 1;
+    return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
+  }
+
+  function freqToMidi(f) { return 69 + 12 * Math.log(f / 440) / Math.LN2; }
+  function midiToFreq(m) { return 440 * Math.pow(2, (m - 69) / 12); }
+
+  /* one pass of YIN over the decimated signal */
+  function pitchTrack(x, sr, opts) {
+    opts = opts || {};
+    var win = opts.window || Math.round(sr * 0.043);
+    var hop = opts.hop || Math.round(sr * 0.0107);
+    var minF = opts.minFreq || 70;
+    var maxF = opts.maxFreq || 1200;
+    var yin = global.Pitchfinder.YIN({
+      sampleRate: sr,
+      threshold: opts.yinThreshold == null ? 0.12 : opts.yinThreshold,
+      probabilityThreshold: opts.probabilityThreshold == null ? 0.1 : opts.probabilityThreshold,
+      bufferSize: win
+    });
+    var frames = [];
+    for (var start = 0; start + win <= x.length; start += hop) {
+      var buf = x.subarray(start, start + win);
+      var f = null;
+      try { f = yin(buf); } catch (e) { f = null; }
+      var rms = 0;
+      for (var i = 0; i < buf.length; i += 4) rms += buf[i] * buf[i];
+      rms = Math.sqrt(rms / (buf.length / 4));
+      var voiced = !!f && f >= minF && f <= maxF;
+      frames.push({
+        t: (start + win / 2) / sr,
+        f: voiced ? f : null,
+        midi: voiced ? freqToMidi(f) : null,
+        rms: rms
+      });
+    }
+    return { frames: frames, win: win, hop: hop, sr: sr };
+  }
+
+  /* kill single-frame spikes and octave slips before segmenting */
+  function cleanTrack(frames, hopSec) {
+    var n = frames.length;
+    var out = frames.map(function (fr) { return { t: fr.t, midi: fr.midi, rms: fr.rms, f: fr.f }; });
+    for (var i = 0; i < n; i++) {
+      if (out[i].midi == null) continue;
+      var neigh = [];
+      for (var k = -2; k <= 2; k++) {
+        var j = i + k;
+        if (j < 0 || j >= n || k === 0) continue;
+        if (out[j].midi != null) neigh.push(out[j].midi);
+      }
+      if (neigh.length >= 2) {
+        var med = median(neigh);
+        /* octave error: our frame sits a whole octave from the local median */
+        if (Math.abs(out[i].midi - med) > 10.5) {
+          var cand = out[i].midi + (out[i].midi > med ? -12 : 12);
+          if (Math.abs(cand - med) < Math.abs(out[i].midi - med)) out[i].midi = cand;
+        }
+        /* a lone spike against both neighbours is noise, not a note change */
+        if (Math.abs(out[i].midi - med) > 6 && neigh.length === 4) {
+          var prev = out[i - 1].midi, next = out[i + 1].midi;
+          if (prev != null && next != null && Math.abs(prev - next) < 1.2) out[i].midi = med;
+        }
+      }
+    }
+    return out;
+  }
+
+  /* group frames into notes */
+  function segment(track, opts) {
+    opts = opts || {};
+    var frames = track.frames, hopSec = track.hop / track.sr, winSec = track.win / track.sr;
+    var minDur = opts.minNoteSeconds == null ? 0.07 : opts.minNoteSeconds;
+    var gapBreak = opts.gapSeconds == null ? 0.045 : opts.gapSeconds;
+    var semitoneBreak = opts.semitoneBreak == null ? 0.62 : opts.semitoneBreak;
+    var notes = [];
+    var cur = null;
+    var lastVoicedT = null;
+    var pendingJump = null;
+
+    function close(endT) {
+      if (!cur) return;
+      var dur = endT - cur.t;
+      if (dur >= minDur) {
+        var midis = cur.midis;
+        var m = median(midis);
+        var semis = Math.round(m);
+        var devs = midis.map(function (v) { return v - semis; });
+        notes.push({
+          t: +cur.t.toFixed(4),
+          dur: +dur.toFixed(4),
+          midi: semis,
+          cents: +(median(devs) * 100).toFixed(1),
+          strength: +(cur.rms / (cur.rmsMax || 1)).toFixed(3),
+          frames: midis.length,
+          span: { lo: +Math.min.apply(null, midis).toFixed(2), hi: +Math.max.apply(null, midis).toFixed(2) }
+        });
+      }
+      cur = null;
+    }
+
+    for (var i = 0; i < frames.length; i++) {
+      var fr = frames[i];
+      if (fr.midi == null) {
+        if (cur && lastVoicedT != null && fr.t - lastVoicedT > gapBreak) close(lastVoicedT + winSec / 2);
+        continue;
+      }
+      if (!cur) {
+        cur = { t: Math.max(0, fr.t - winSec / 2), midis: [fr.midi], rms: fr.rms, rmsMax: fr.rms, rmsSeries: [fr.rms] };
+        lastVoicedT = fr.t;
+        pendingJump = null;
+        continue;
+      }
+      var ref = median(cur.midis);
+      var jump = Math.abs(fr.midi - ref);
+      if (jump > semitoneBreak) {
+        /* require the new pitch to hold for two frames so a slide or a spike
+           does not split a note */
+        if (pendingJump == null) {
+          pendingJump = { midi: fr.midi, count: 1, t: fr.t, rms: fr.rms };
+        } else {
+          pendingJump.count++;
+          pendingJump.midi = (pendingJump.midi + fr.midi) / 2;
+        }
+        if (pendingJump.count >= 2 && Math.abs(pendingJump.midi - ref) > semitoneBreak) {
+          var cutT = Math.max(0, pendingJump.t - winSec / 2);
+          close(cutT);
+          cur = { t: cutT, midis: [fr.midi], rms: fr.rms, rmsMax: fr.rms, rmsSeries: [fr.rms] };
+          pendingJump = null;
+        }
+      } else {
+        pendingJump = null;
+        /* the same pitch played twice is still two notes: a dip and then a new
+           attack inside a held note splits it */
+        var rs = cur.rmsSeries;
+        if (rs.length >= 6 && fr.t - cur.t > minDur * 1.4) {
+          var recentMin = Math.min.apply(null, rs.slice(-6));
+          var recentMax = Math.max.apply(null, rs.slice(-6));
+          var isAttack = fr.rms > recentMin * 2.2 && fr.rms > cur.rmsMax * 0.8 && fr.rms > 0.02;
+          var hadDip = recentMin < recentMax * 0.45;
+          if (isAttack && hadDip) {
+            var at = Math.max(0, fr.t - winSec / 2);
+            close(at);
+            cur = { t: at, midis: [fr.midi], rms: fr.rms, rmsMax: fr.rms, rmsSeries: [fr.rms] };
+            lastVoicedT = fr.t;
+            continue;
+          }
+        }
+        cur.midis.push(fr.midi);
+        cur.rms = Math.max(cur.rms, fr.rms);
+        cur.rmsMax = Math.max(cur.rmsMax, fr.rms);
+        cur.rmsSeries.push(fr.rms);
+        if (cur.rmsSeries.length > 40) cur.rmsSeries.shift();
+      }
+      lastVoicedT = fr.t;
+    }
+    if (cur && lastVoicedT != null) close(lastVoicedT + winSec / 2);
+    return notes;
+  }
+
+  function analyze(samples, sr, opts) {
+    opts = opts || {};
+    var t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    var dec = decimate(samples, sr);
+    var track = pitchTrack(dec.data, dec.rate, opts);
+    var cleaned = cleanTrack(track.frames, track.hop / track.sr);
+    var notes = segment({ frames: cleaned, hop: track.hop, win: track.win, sr: track.sr }, opts);
+    var ms = ((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - t0;
+    var voiced = cleaned.filter(function (f) { return f.midi != null; }).length;
+    return {
+      notes: notes,
+      diag: {
+        ms: Math.round(ms),
+        frames: cleaned.length,
+        voicedFrames: voiced,
+        windowMs: +(track.win / track.sr * 1000).toFixed(1),
+        hopMs: +(track.hop / track.sr * 1000).toFixed(1),
+        analysisRate: track.sr,
+        minNoteSeconds: opts.minNoteSeconds == null ? 0.07 : opts.minNoteSeconds,
+        gapSeconds: opts.gapSeconds == null ? 0.045 : opts.gapSeconds,
+        semitoneBreak: opts.semitoneBreak == null ? 0.62 : opts.semitoneBreak,
+        yinThreshold: opts.yinThreshold == null ? 0.12 : opts.yinThreshold,
+        minFreq: opts.minFreq || 70,
+        maxFreq: opts.maxFreq || 1200,
+        notes: notes.length
+      }
+    };
+  }
+
+  var api = { analyze: analyze, freqToMidi: freqToMidi, midiToFreq: midiToFreq, decimate: decimate };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  global.BeatMelody = api;
+})(typeof window !== 'undefined' ? window : globalThis);

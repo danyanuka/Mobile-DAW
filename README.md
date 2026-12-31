@@ -12,13 +12,27 @@ Live: https://danyanuka.github.io/Mobile-DAW/
 - `build.py` - inlines `src/dsp.js` and `src/app.js` into `page.html` and writes `index.html` (plus mirrors into `repo/`).
 - `index.html` - the built, self-contained page. This is what gets deployed.
 
+## Channels
+
+A project holds channels. A channel is either **beat** (tap a drum, the app
+clusters the hits into lanes) or **melody** (hum, sing or play one note at a
+time; the app pitch-tracks it into notes you can edit on a piano roll).
+
+Melody tracking is YIN (the bundled pitchfinder build, no network): the take is
+decimated to 16 kHz, YIN runs on ~43 ms windows every ~11 ms, octave slips are
+corrected against the local median, and the pitch track is cut into notes on
+pitch changes and gaps. Playback voices for melody channels are piano and
+strings, synthesised in the browser.
+
 ## Project file
 
-Save project writes one JSON file with everything needed to reopen the take on
-another device: grid and BPM, lanes (names, mutes), every note with its edits,
-the analysis log (per-hit cluster distances, band shapes, tail, flux, the
-thresholds used, and every candidate that was dropped and why), and the take
-audio as base64 WAV unless the `audio in file` chip is switched off.
+Save project writes one JSON file with everything needed to reopen the project
+on another device: the grid and BPM, every channel (type, name, lanes or
+instrument, every note with its edits), the analysis behind each channel (for a
+beat: per-hit cluster distances, band shapes, tail, flux, the thresholds used
+and every candidate that was dropped and why; for a melody: the YIN and
+segmentation settings), and each channel's take audio as base64 WAV unless it is
+stripped. Version 2 adds channels; version 1 files still open.
 
 Open project reads that file back and restores the whole arrangement. A file
 saved without audio still restores the grid, lanes and notes; only the take
