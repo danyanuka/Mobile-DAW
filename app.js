@@ -1064,10 +1064,37 @@
     return buf;
   };
 
+  /* tap strength is a real velocity: the take's own range is mapped onto
+     30..127 so the dynamics he played are the dynamics he hears and exports */
+  App.prototype.velStats = function (notes) {
+    var lo = 1, hi = 0, n = 0;
+    for (var i = 0; i < (notes || []).length; i++) {
+      var v = notes[i].strength;
+      if (v == null || isNaN(v)) continue;
+      lo = Math.min(lo, v); hi = Math.max(hi, v); n++;
+    }
+    if (!n || hi - lo < 0.08) return { lo: 0, hi: 1, flat: true };
+    return { lo: lo, hi: hi, flat: false };
+  };
+
+  App.prototype.velocityOf = function (strength) {
+    var r = this.velRange || { lo: 0, hi: 1, flat: true };
+    var v = strength == null ? 0.7 : strength;
+    var t = r.flat ? Math.min(1, Math.max(0, v)) : (v - r.lo) / (r.hi - r.lo);
+    t = Math.min(1, Math.max(0, t));
+    return Math.round(30 + 97 * t);
+  };
+
+  /* amplitude for a velocity: equal-ish loudness steps, not linear */
+  App.prototype.ampOf = function (vel, base, span) {
+    var t = Math.min(1, Math.max(0, (vel - 30) / 97));
+    return (base == null ? 0.12 : base) + (span == null ? 0.95 : span) * Math.pow(t, 1.5);
+  };
+
   App.prototype.fire = function (lane, when, strength) {
     var ctx = this.audio();
     var v = this.variants[lane];
-    var amp = 0.8 + 0.35 * (strength == null ? 0.7 : Math.min(1, strength));
+    var amp = this.ampOf(this.velocityOf(strength));
     var out = ctx.createGain();
     out.gain.value = amp;
     out.connect(ctx.destination);
@@ -1594,6 +1621,7 @@
       names: autoNames,
       duration: bars * 4 * res.beat
     };
+    this.velRange = this.velStats(this.take.hits);
     this.bindTakeToChannel();
     try {
       this.takeBuffer = this.ctx.createBuffer(1, samples.length, sr);
@@ -2025,6 +2053,63 @@
 
   /* A metronome click lands in the recording through the speaker. Notch out the
      click's tone so it stops counting as a hit. */
+  App.prototype.exportMelodyMidi = function () {
+    var m = this.melody;
+    if (!m || !m.notes.length) { this.toast('No notes to export yet.'); return; }
+    var ppq = 480, bpm = m.bpm;
+    var usPerBeat = Math.round(60000000 / bpm);
+    function vlq(n) {
+      var out = [n & 0x7f];
+      n >>= 7;
+      while (n > 0) { out.unshift((n & 0x7f) | 0x80); n >>= 7; }
+      return out;
+    }
+    function nameEvent(str) {
+      var bytes = [];
+      var enc = new TextEncoder().encode(String(str));
+      for (var i = 0; i < enc.length && i < 120; i++) bytes.push(enc[i]);
+      return [0xff, 0x03].concat(vlq(bytes.length), bytes);
+    }
+    function trackBytes(events) {
+      events.sort(function (a, b) { return a.tick - b.tick || a.order - b.order; });
+      var out = [], last = 0;
+      for (var i = 0; i < events.length; i++) {
+        var d = events[i].tick - last;
+        if (d < 0) d = 0;
+        last = events[i].tick;
+        out = out.concat(vlq(d), events[i].data);
+      }
+      return out.concat([0x00, 0xff, 0x2f, 0x00]);
+    }
+    var tracks = [];
+    tracks.push(trackBytes([
+      { tick: 0, order: 0, data: nameEvent('Beat Sketch melody ' + bpm + ' BPM') },
+      { tick: 0, order: 0, data: [0xff, 0x51, 0x03, (usPerBeat >> 16) & 255, (usPerBeat >> 8) & 255, usPerBeat & 255] },
+      { tick: 0, order: 0, data: [0xff, 0x58, 0x04, 4, 2, 24, 8] }
+    ]));
+    var ch = this.activeChannel();
+    var evs = [{ tick: 0, order: 0, data: nameEvent((ch && ch.name) || 'Melody') },
+               { tick: 0, order: 0, data: [0xc0, 0] }];
+    var toTick = function (sec) { return Math.round(Math.max(0, sec) / 60 * bpm * ppq); };
+    for (var i = 0; i < m.notes.length; i++) {
+      var n = m.notes[i];
+      var on = toTick(n.t), off = Math.max(on + 1, toTick(n.t + n.dur));
+      var vel = Math.max(1, Math.min(127, this.velocityOf(n.strength)));
+      evs.push({ tick: on, order: 1, data: [0x90, Math.max(0, Math.min(127, n.midi)), vel] });
+      evs.push({ tick: off, order: 0, data: [0x80, Math.max(0, Math.min(127, n.midi)), 0] });
+    }
+    tracks.push(trackBytes(evs));
+    var out = [0x4d, 0x54, 0x68, 0x64, 0, 0, 0, 6, 0, 1, 0, tracks.length];
+    var d = Math.round(60000 / bpm / ppq * 1000);
+    out = out.concat([d >> 8, d & 255]);
+    for (var k = 0; k < tracks.length; k++) {
+      var len = tracks[k].length;
+      out = out.concat([0x4d, 0x54, 0x72, 0x6b, (len >> 24) & 255, (len >> 16) & 255, (len >> 8) & 255, len & 255], tracks[k]);
+    }
+    this.downloadBlob(new Blob([new Uint8Array(out)], { type: 'audio/midi' }), 'beat-sketch-melody-' + bpm + 'bpm.mid');
+    this.toast('Melody exported as MIDI, ' + m.notes.length + ' notes with their velocities.');
+  };
+
   App.prototype.notchClicks = function (x, sr) {
     var freqs = [1600, 4800, 8000], out = x;
     for (var f = 0; f < freqs.length; f++) {
@@ -2046,6 +2131,7 @@
   /* ---------------- MIDI ---------------- */
 
   App.prototype.exportMidi = function () {
+    if (this.screen === 'melody' && this.melody) return this.exportMelodyMidi();
     var t = this.take;
     if (!t) return;
     var ppq = 480, bpm = t.bpm;
@@ -2099,7 +2185,7 @@
         var tick = Math.round(Math.max(0, hit.t - ph) / 60 * bpm * ppq);
         var note = LANES[lane].midi;
         var ch = lane & 15;
-        var vel = Math.max(40, Math.min(127, Math.round(70 + 50 * (hit.strength || 0.6))));
+        var vel = Math.max(1, Math.min(127, this.velocityOf(hit.strength)));
         evs.push({ tick: tick, data: [0x90 | ch, note, vel] });
         evs.push({ tick: tick + 60, data: [0x80 | ch, note, 0] });
       }
@@ -2112,14 +2198,7 @@
       var tr = tracks[ti];
       bytes = bytes.concat([0x4d, 0x54, 0x72, 0x6b, (tr.length >> 24) & 255, (tr.length >> 16) & 255, (tr.length >> 8) & 255, tr.length & 255], tr);
     }
-    var blob = new Blob([new Uint8Array(bytes)], { type: 'audio/midi' });
-    var url = URL.createObjectURL(blob);
-    var a = document.createElement('a');
-    a.href = url;
-    a.download = 'beat-sketch-' + bpm + 'bpm.mid';
-    document.body.appendChild(a);
-    a.click();
-    setTimeout(function () { URL.revokeObjectURL(url); a.remove(); }, 2000);
+    this.downloadBlob(new Blob([new Uint8Array(bytes)], { type: 'audio/midi' }), 'beat-sketch-' + bpm + 'bpm.mid');
   };
 
   var mounted = null;
@@ -2294,6 +2373,7 @@
         duration: ch.duration || 2
       };
       this.analysis = ch.analysis ? { diag: ch.analysis.diag || {}, hits: this.take.hits } : {};
+      this.velRange = this.velStats(this.take.hits);
       this.pb = { active: false, offset: 0, startAt: 0, ptr: 0, raf: 0, timer: 0 };
       this.screen = 'result';
     } else {
@@ -2311,6 +2391,7 @@
         diag: ch.analysis || {}
       };
       this.mpb = { active: false, offset: 0, startAt: 0, ptr: 0, timer: 0, raf: 0 };
+      this.velRange = this.velStats(this.melody.notes);
       this.screen = 'melody';
     }
     this.render();
@@ -2422,6 +2503,7 @@
     this.gridDiv = this.gridDiv || 16;
     this.instrument = this.instrument || 'piano';
     this.mpb = { active: false, offset: 0, startAt: 0, ptr: 0, timer: 0, raf: 0 };
+    this.velRange = this.velStats(this.melody.notes);
     this.bindMelodyToChannel();
     this.screen = 'melody';
     this.render();
@@ -2500,7 +2582,10 @@
     this.mloopBtn = h('button', 'bs-btn bs-compact' + (this.loop ? ' on' : ''), 'Loop');
     this.mloopBtn.type = 'button';
     this.mloopBtn.onclick = function () { self.loop = !self.loop; this.classList.toggle('on', self.loop); };
-    tr.appendChild(this.mplayBtn); tr.appendChild(rew); tr.appendChild(this.mloopBtn);
+    var midiBtn = h('button', 'bs-btn bs-compact', 'MIDI');
+    midiBtn.type = 'button';
+    midiBtn.onclick = function () { self.exportMelodyMidi(); };
+    tr.appendChild(this.mplayBtn); tr.appendChild(rew); tr.appendChild(this.mloopBtn); tr.appendChild(midiBtn);
     wrap.appendChild(tr);
 
     var tools = h('div', 'bs-tools');
@@ -2776,7 +2861,7 @@
   App.prototype.playInstrument = function (name, midi, when, dur, strength) {
     var ctx = this.audio();
     var f = 440 * Math.pow(2, (midi - 69) / 12);
-    var amp = 0.16 + 0.12 * Math.min(1, strength == null ? 0.8 : strength);
+    var amp = this.ampOf(this.velocityOf(strength), 0.1, 0.9);
     var out = ctx.createGain();
     out.gain.value = amp;
     out.connect(ctx.destination);
