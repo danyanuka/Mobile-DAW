@@ -370,7 +370,9 @@
         if (sizes[c7] > sizes[c8]) continue;
         var acc2 = 0;
         for (var d6 = 0; d6 < dim; d6++) acc2 += Math.pow(meds[c7][d6] - meds[c8][d6], 2);
-        if (Math.sqrt(acc2 / dim) < 7.5) { alive[c7] = false; break; }
+        /* only fold a group that really is the same drum. 7.5 used to swallow
+           two different low sounds 6.9 apart; distinct drums sit above 6. */
+        if (Math.sqrt(acc2 / dim) < 5.5) { alive[c7] = false; break; }
       }
     }
     var live = [];
@@ -439,13 +441,21 @@
     }
 
     var LANE_LABEL = ['kick', 'snare', 'hat', 'perc'];
+    /* a leftover group that is not bright is not a hi-hat: call it perc */
+    function toneName(cid, laneIdx) {
+      if (laneIdx === 0) return 'kick';
+      if (laneIdx === 1) return 'snare';
+      if (laneIdx === 3) return 'hat';
+      var bright = meanBands(cid, HIGH) - meanBands(cid, LOW);
+      return bright > 8 ? 'hat' : 'perc';
+    }
     var clusters = live.map(function (cid) {
       var laneIdx = laneOf[cid], size = 0;
       for (var q9 = 0; q9 < assign.length; q9++) if (assign[q9] === cid) size++;
       return {
         cluster: cid,
         lane: laneIdx,
-        laneName: LANE_LABEL[laneIdx] || ('lane ' + laneIdx),
+        laneName: toneName(cid, laneIdx) || ('lane ' + laneIdx),
         hits: size,
         tone: {
           low: +meanBands(cid, LOW).toFixed(2),
@@ -590,6 +600,12 @@
 
     var tempo = estimateTempo(hits);
     var ms = ((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - t0;
+    var laneNames = [];
+    for (var ln = 0; ln < kk; ln++) {
+      var match = null;
+      for (var cn = 0; cn < clusters.length; cn++) if (clusters[cn].lane === ln) { match = clusters[cn]; break; }
+      laneNames.push(match ? match.laneName : ('lane ' + ln));
+    }
     var thresholds = {
       sensitivity: sens,
       peakHeight: sensHeight,
@@ -601,13 +617,13 @@
       voiceStrengthBelow: 0.35,
       ringGapSeconds: [0.04, 0.13],
       ringQuieterBy: 5,
-      clusterMergeDistance: 7.5,
+      clusterMergeDistance: 5.5,
       clusterDimensions: dim,
       bands: NB,
       bandEdgesHz: EDGES
     };
     return {
-      hits: hits, bpm: tempo.bpm, beat: tempo.beat, lanes: kk,
+      hits: hits, bpm: tempo.bpm, beat: tempo.beat, lanes: kk, names: laneNames,
       diag: {
         frames: frames, peaks: P.length, merged: merged.length, noRing: noRing.length,
         hits: hits.length, ms: Math.round(ms), hop: hop, bands: NB,
@@ -2571,7 +2587,12 @@
     var bars = Math.max(1, Math.ceil((last + 0.05) / (res.beat * 4)));
     this.phase = this.estimatePhase(res.hits, res.beat);
     this.analysis = res;
-    var autoNames = (LANE_NAMES[res.lanes] || LANES.map(function (l) { return l.name; })).slice();
+    var autoNames;
+    if (res.names && res.names.length === res.lanes) {
+      autoNames = res.names.map(function (nm) { return nm.charAt(0).toUpperCase() + nm.slice(1); });
+    } else {
+      autoNames = (LANE_NAMES[res.lanes] || LANES.map(function (l) { return l.name; })).slice();
+    }
     if (this.take && this.take.names && this.take.names.length === res.lanes) autoNames = this.take.names.slice();
     this.take = {
       hits: res.hits,

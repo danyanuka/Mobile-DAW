@@ -1611,7 +1611,12 @@
     var bars = Math.max(1, Math.ceil((last + 0.05) / (res.beat * 4)));
     this.phase = this.estimatePhase(res.hits, res.beat);
     this.analysis = res;
-    var autoNames = (LANE_NAMES[res.lanes] || LANES.map(function (l) { return l.name; })).slice();
+    var autoNames;
+    if (res.names && res.names.length === res.lanes) {
+      autoNames = res.names.map(function (nm) { return nm.charAt(0).toUpperCase() + nm.slice(1); });
+    } else {
+      autoNames = (LANE_NAMES[res.lanes] || LANES.map(function (l) { return l.name; })).slice();
+    }
     if (this.take && this.take.names && this.take.names.length === res.lanes) autoNames = this.take.names.slice();
     this.take = {
       hits: res.hits,
