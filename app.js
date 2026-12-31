@@ -2638,7 +2638,8 @@
     var rows = range.hi - range.lo;
     var rowH = Math.max(12, Math.min(26, Math.floor(320 / Math.max(1, rows))));
     var hgt = rows * rowH;
-    return { w: w, h: hgt, rowH: rowH, rows: rows, lo: range.lo, hi: range.hi, dur: this.melody.duration, range: range };
+    var keyW = rowH >= 16 ? 34 : 28;
+    return { w: w, h: hgt, rowH: rowH, rows: rows, lo: range.lo, hi: range.hi, dur: this.melody.duration, range: range, keyW: keyW, noteW: Math.max(60, w - keyW) };
   };
 
   App.prototype.drawRoll = function () {
@@ -2654,34 +2655,51 @@
     var g = cv.getContext('2d');
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.clearRect(0, 0, L.w, L.h);
-    var pps = L.w / Math.max(0.5, L.dur);
+    var pps = L.noteW / Math.max(0.5, L.dur);
+    var keyW = L.keyW;
 
-    /* rows: black keys darker */
+    /* rows: black keys darker, with a piano key strip down the left edge */
     var NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+    var labelEvery = L.rowH >= 15 ? 1 : 2;
     for (var i = 0; i < L.rows; i++) {
       var midi = L.hi - i;
       var pc = ((midi % 12) + 12) % 12;
       var black = NAMES[pc].indexOf('#') >= 0;
       var y = i * L.rowH;
       g.fillStyle = black ? 'rgba(255,255,255,.045)' : 'rgba(255,255,255,.09)';
-      g.fillRect(0, y, L.w, L.rowH - 1);
+      g.fillRect(keyW, y, L.w - keyW, L.rowH - 1);
       if (pc === 0) {
         g.fillStyle = 'rgba(255,255,255,.35)';
-        g.fillRect(0, y, L.w, 1);
+        g.fillRect(keyW, y, L.w - keyW, 1);
+      }
+      /* the key itself */
+      g.fillStyle = black ? '#15181d' : '#d8dde4';
+      g.fillRect(0, y, black ? keyW * 0.62 : keyW - 3, L.rowH - 1);
+      g.fillStyle = 'rgba(0,0,0,.25)';
+      g.fillRect(0, y + L.rowH - 1, keyW, 1);
+      if (pc === 0 && (midi % labelEvery === 0)) {
+        g.fillStyle = 'rgba(10,12,16,.85)';
+        g.font = '600 ' + Math.max(8, Math.min(11, L.rowH - 4)) + 'px system-ui,sans-serif';
+        g.textAlign = 'right';
+        g.textBaseline = 'middle';
+        g.fillText('C' + (Math.floor(midi / 12) - 1), keyW - 5, y + L.rowH / 2);
       }
     }
+    /* the divider between keys and notes */
+    g.fillStyle = 'rgba(0,0,0,.55)';
+    g.fillRect(keyW - 1, 0, 1, L.h);
     /* bar lines */
     var bar = this.barLen();
     g.fillStyle = 'rgba(255,255,255,.18)';
     for (var b = 0; b * bar < L.dur; b++) {
-      var x = b * bar * pps;
+      var x = keyW + b * bar * pps;
       g.fillRect(x, 0, 1, L.h);
     }
     /* notes */
     for (var n = 0; n < m.notes.length; n++) {
       var note = m.notes[n];
       var yTop = (L.hi - note.midi) * L.rowH;
-      var x0 = note.t * pps;
+      var x0 = keyW + note.t * pps;
       var wpx = Math.max(6, note.dur * pps - 1);
       var selected = this.selNote === n;
       g.fillStyle = selected ? 'rgba(255,255,255,.92)' : 'rgba(111,184,255,.85)';
@@ -2707,7 +2725,7 @@
     }
     /* playhead */
     if (this.mpb && this.mpb.active) {
-      var px = this.melodyPos() * pps;
+      var px = keyW + this.melodyPos() * pps;
       g.fillStyle = 'rgba(255,143,94,.95)';
       g.fillRect(px, 0, 2, L.h);
     }
@@ -2720,10 +2738,11 @@
     var rect = this.rollEl.getBoundingClientRect();
     var x = ev.clientX - rect.left;
     var y = ev.clientY - rect.top;
-    var pps = L.w / Math.max(0.5, L.dur);
+    var pps = L.noteW / Math.max(0.5, L.dur);
+    if (x < L.keyW - 1) return { index: -1, L: L, pps: pps, x: x, y: y };
     for (var i = 0; i < m.notes.length; i++) {
       var n = m.notes[i];
-      var x0 = n.t * pps, x1 = (n.t + n.dur) * pps;
+      var x0 = L.keyW + n.t * pps, x1 = L.keyW + (n.t + n.dur) * pps;
       var yTop = (L.hi - n.midi) * L.rowH;
       if (x >= x0 - 4 && x <= x1 + 4 && y >= yTop && y <= yTop + L.rowH) return { index: i, L: L, pps: pps, x: x, y: y };
     }

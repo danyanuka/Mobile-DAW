@@ -732,15 +732,21 @@
       var buf = x.subarray(start, start + win);
       var f = null;
       try { f = yin(buf); } catch (e) { f = null; }
-      var rms = 0;
+      var rms = 0, hf = 0;
       for (var i = 0; i < buf.length; i += 4) rms += buf[i] * buf[i];
       rms = Math.sqrt(rms / (buf.length / 4));
+      for (var i2 = 1; i2 < buf.length; i2++) {
+        var d = buf[i2] - buf[i2 - 1];
+        hf += d * d;
+      }
+      hf = Math.sqrt(hf / (buf.length - 1));
       var voiced = !!f && f >= minF && f <= maxF;
       frames.push({
         t: (start + win / 2) / sr,
         f: voiced ? f : null,
         midi: voiced ? freqToMidi(f) : null,
-        rms: rms
+        rms: rms,
+        hf: hf
       });
     }
     return { frames: frames, win: win, hop: hop, sr: sr };
@@ -749,7 +755,7 @@
   /* kill single-frame spikes and octave slips before segmenting */
   function cleanTrack(frames, hopSec) {
     var n = frames.length;
-    var out = frames.map(function (fr) { return { t: fr.t, midi: fr.midi, rms: fr.rms, f: fr.f }; });
+    var out = frames.map(function (fr) { return { t: fr.t, midi: fr.midi, rms: fr.rms, hf: fr.hf, f: fr.f }; });
     for (var i = 0; i < n; i++) {
       if (out[i].midi == null) continue;
       var neigh = [];
@@ -808,12 +814,43 @@
       cur = null;
     }
 
+    var reartGap = opts.reartGapSeconds == null ? 0.018 : opts.reartGapSeconds;
+    var reartCents = opts.reartSemitones == null ? 1.05 : opts.reartSemitones;
+    var unvoicedRun = 0;
+    var hfHist = [];
+    var splitCount = 0;
+
     for (var i = 0; i < frames.length; i++) {
       var fr = frames[i];
       if (fr.midi == null) {
+        unvoicedRun++;
         if (cur && lastVoicedT != null && fr.t - lastVoicedT > gapBreak) close(lastVoicedT + winSec / 2);
         continue;
       }
+      /* a re-articulated note ("da-da") shows up as a short consonant gap or a
+         burst of high-frequency energy between two stretches of the same pitch */
+      if (cur && lastVoicedT != null) {
+        var sinceVoiced = fr.t - lastVoicedT;
+        var samePitch = Math.abs(fr.midi - median(cur.midis)) <= reartCents;
+        var shortGap = unvoicedRun >= 2 && sinceVoiced >= reartGap && sinceVoiced <= gapBreak;
+        var hfLocal = hfHist.length >= 5 ? median(hfHist.slice(-5)) : null;
+        var dip = cur.rmsSeries.length >= 3 ? Math.min.apply(null, cur.rmsSeries.slice(-4)) < cur.rmsMax * 0.55 : false;
+        var burst = hfLocal != null && fr.hf > hfLocal * 3.0 && dip;
+        if (samePitch && burst && fr.t - cur.t > minDur * 1.15) {
+          var at2 = Math.max(0, (lastVoicedT + hopSec / 2));
+          close(at2);
+          cur = { t: Math.max(0, fr.t - winSec / 2), midis: [fr.midi], rms: fr.rms, rmsMax: fr.rms, rmsSeries: [fr.rms] };
+          splitCount++;
+          lastVoicedT = fr.t;
+          unvoicedRun = 0;
+          hfHist.push(fr.hf);
+          if (hfHist.length > 12) hfHist.shift();
+          continue;
+        }
+      }
+      unvoicedRun = 0;
+      hfHist.push(fr.hf);
+      if (hfHist.length > 12) hfHist.shift();
       if (!cur) {
         cur = { t: Math.max(0, fr.t - winSec / 2), midis: [fr.midi], rms: fr.rms, rmsMax: fr.rms, rmsSeries: [fr.rms] };
         lastVoicedT = fr.t;
@@ -864,6 +901,7 @@
       lastVoicedT = fr.t;
     }
     if (cur && lastVoicedT != null) close(lastVoicedT + winSec / 2);
+    notes.splits = splitCount;
     return notes;
   }
 
@@ -891,7 +929,8 @@
         yinThreshold: opts.yinThreshold == null ? 0.12 : opts.yinThreshold,
         minFreq: opts.minFreq || 70,
         maxFreq: opts.maxFreq || 1200,
-        notes: notes.length
+        notes: notes.length,
+        rearticulations: notes.splits || 0
       }
     };
   }

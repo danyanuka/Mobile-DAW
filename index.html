@@ -751,15 +751,21 @@
       var buf = x.subarray(start, start + win);
       var f = null;
       try { f = yin(buf); } catch (e) { f = null; }
-      var rms = 0;
+      var rms = 0, hf = 0;
       for (var i = 0; i < buf.length; i += 4) rms += buf[i] * buf[i];
       rms = Math.sqrt(rms / (buf.length / 4));
+      for (var i2 = 1; i2 < buf.length; i2++) {
+        var d = buf[i2] - buf[i2 - 1];
+        hf += d * d;
+      }
+      hf = Math.sqrt(hf / (buf.length - 1));
       var voiced = !!f && f >= minF && f <= maxF;
       frames.push({
         t: (start + win / 2) / sr,
         f: voiced ? f : null,
         midi: voiced ? freqToMidi(f) : null,
-        rms: rms
+        rms: rms,
+        hf: hf
       });
     }
     return { frames: frames, win: win, hop: hop, sr: sr };
@@ -768,7 +774,7 @@
   /* kill single-frame spikes and octave slips before segmenting */
   function cleanTrack(frames, hopSec) {
     var n = frames.length;
-    var out = frames.map(function (fr) { return { t: fr.t, midi: fr.midi, rms: fr.rms, f: fr.f }; });
+    var out = frames.map(function (fr) { return { t: fr.t, midi: fr.midi, rms: fr.rms, hf: fr.hf, f: fr.f }; });
     for (var i = 0; i < n; i++) {
       if (out[i].midi == null) continue;
       var neigh = [];
@@ -827,12 +833,43 @@
       cur = null;
     }
 
+    var reartGap = opts.reartGapSeconds == null ? 0.018 : opts.reartGapSeconds;
+    var reartCents = opts.reartSemitones == null ? 1.05 : opts.reartSemitones;
+    var unvoicedRun = 0;
+    var hfHist = [];
+    var splitCount = 0;
+
     for (var i = 0; i < frames.length; i++) {
       var fr = frames[i];
       if (fr.midi == null) {
+        unvoicedRun++;
         if (cur && lastVoicedT != null && fr.t - lastVoicedT > gapBreak) close(lastVoicedT + winSec / 2);
         continue;
       }
+      /* a re-articulated note ("da-da") shows up as a short consonant gap or a
+         burst of high-frequency energy between two stretches of the same pitch */
+      if (cur && lastVoicedT != null) {
+        var sinceVoiced = fr.t - lastVoicedT;
+        var samePitch = Math.abs(fr.midi - median(cur.midis)) <= reartCents;
+        var shortGap = unvoicedRun >= 2 && sinceVoiced >= reartGap && sinceVoiced <= gapBreak;
+        var hfLocal = hfHist.length >= 5 ? median(hfHist.slice(-5)) : null;
+        var dip = cur.rmsSeries.length >= 3 ? Math.min.apply(null, cur.rmsSeries.slice(-4)) < cur.rmsMax * 0.55 : false;
+        var burst = hfLocal != null && fr.hf > hfLocal * 3.0 && dip;
+        if (samePitch && burst && fr.t - cur.t > minDur * 1.15) {
+          var at2 = Math.max(0, (lastVoicedT + hopSec / 2));
+          close(at2);
+          cur = { t: Math.max(0, fr.t - winSec / 2), midis: [fr.midi], rms: fr.rms, rmsMax: fr.rms, rmsSeries: [fr.rms] };
+          splitCount++;
+          lastVoicedT = fr.t;
+          unvoicedRun = 0;
+          hfHist.push(fr.hf);
+          if (hfHist.length > 12) hfHist.shift();
+          continue;
+        }
+      }
+      unvoicedRun = 0;
+      hfHist.push(fr.hf);
+      if (hfHist.length > 12) hfHist.shift();
       if (!cur) {
         cur = { t: Math.max(0, fr.t - winSec / 2), midis: [fr.midi], rms: fr.rms, rmsMax: fr.rms, rmsSeries: [fr.rms] };
         lastVoicedT = fr.t;
@@ -883,6 +920,7 @@
       lastVoicedT = fr.t;
     }
     if (cur && lastVoicedT != null) close(lastVoicedT + winSec / 2);
+    notes.splits = splitCount;
     return notes;
   }
 
@@ -910,7 +948,8 @@
         yinThreshold: opts.yinThreshold == null ? 0.12 : opts.yinThreshold,
         minFreq: opts.minFreq || 70,
         maxFreq: opts.maxFreq || 1200,
-        notes: notes.length
+        notes: notes.length,
+        rearticulations: notes.splits || 0
       }
     };
   }
@@ -3559,7 +3598,8 @@
     var rows = range.hi - range.lo;
     var rowH = Math.max(12, Math.min(26, Math.floor(320 / Math.max(1, rows))));
     var hgt = rows * rowH;
-    return { w: w, h: hgt, rowH: rowH, rows: rows, lo: range.lo, hi: range.hi, dur: this.melody.duration, range: range };
+    var keyW = rowH >= 16 ? 34 : 28;
+    return { w: w, h: hgt, rowH: rowH, rows: rows, lo: range.lo, hi: range.hi, dur: this.melody.duration, range: range, keyW: keyW, noteW: Math.max(60, w - keyW) };
   };
 
   App.prototype.drawRoll = function () {
@@ -3575,34 +3615,51 @@
     var g = cv.getContext('2d');
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.clearRect(0, 0, L.w, L.h);
-    var pps = L.w / Math.max(0.5, L.dur);
+    var pps = L.noteW / Math.max(0.5, L.dur);
+    var keyW = L.keyW;
 
-    /* rows: black keys darker */
+    /* rows: black keys darker, with a piano key strip down the left edge */
     var NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+    var labelEvery = L.rowH >= 15 ? 1 : 2;
     for (var i = 0; i < L.rows; i++) {
       var midi = L.hi - i;
       var pc = ((midi % 12) + 12) % 12;
       var black = NAMES[pc].indexOf('#') >= 0;
       var y = i * L.rowH;
       g.fillStyle = black ? 'rgba(255,255,255,.045)' : 'rgba(255,255,255,.09)';
-      g.fillRect(0, y, L.w, L.rowH - 1);
+      g.fillRect(keyW, y, L.w - keyW, L.rowH - 1);
       if (pc === 0) {
         g.fillStyle = 'rgba(255,255,255,.35)';
-        g.fillRect(0, y, L.w, 1);
+        g.fillRect(keyW, y, L.w - keyW, 1);
+      }
+      /* the key itself */
+      g.fillStyle = black ? '#15181d' : '#d8dde4';
+      g.fillRect(0, y, black ? keyW * 0.62 : keyW - 3, L.rowH - 1);
+      g.fillStyle = 'rgba(0,0,0,.25)';
+      g.fillRect(0, y + L.rowH - 1, keyW, 1);
+      if (pc === 0 && (midi % labelEvery === 0)) {
+        g.fillStyle = 'rgba(10,12,16,.85)';
+        g.font = '600 ' + Math.max(8, Math.min(11, L.rowH - 4)) + 'px system-ui,sans-serif';
+        g.textAlign = 'right';
+        g.textBaseline = 'middle';
+        g.fillText('C' + (Math.floor(midi / 12) - 1), keyW - 5, y + L.rowH / 2);
       }
     }
+    /* the divider between keys and notes */
+    g.fillStyle = 'rgba(0,0,0,.55)';
+    g.fillRect(keyW - 1, 0, 1, L.h);
     /* bar lines */
     var bar = this.barLen();
     g.fillStyle = 'rgba(255,255,255,.18)';
     for (var b = 0; b * bar < L.dur; b++) {
-      var x = b * bar * pps;
+      var x = keyW + b * bar * pps;
       g.fillRect(x, 0, 1, L.h);
     }
     /* notes */
     for (var n = 0; n < m.notes.length; n++) {
       var note = m.notes[n];
       var yTop = (L.hi - note.midi) * L.rowH;
-      var x0 = note.t * pps;
+      var x0 = keyW + note.t * pps;
       var wpx = Math.max(6, note.dur * pps - 1);
       var selected = this.selNote === n;
       g.fillStyle = selected ? 'rgba(255,255,255,.92)' : 'rgba(111,184,255,.85)';
@@ -3628,7 +3685,7 @@
     }
     /* playhead */
     if (this.mpb && this.mpb.active) {
-      var px = this.melodyPos() * pps;
+      var px = keyW + this.melodyPos() * pps;
       g.fillStyle = 'rgba(255,143,94,.95)';
       g.fillRect(px, 0, 2, L.h);
     }
@@ -3641,10 +3698,11 @@
     var rect = this.rollEl.getBoundingClientRect();
     var x = ev.clientX - rect.left;
     var y = ev.clientY - rect.top;
-    var pps = L.w / Math.max(0.5, L.dur);
+    var pps = L.noteW / Math.max(0.5, L.dur);
+    if (x < L.keyW - 1) return { index: -1, L: L, pps: pps, x: x, y: y };
     for (var i = 0; i < m.notes.length; i++) {
       var n = m.notes[i];
-      var x0 = n.t * pps, x1 = (n.t + n.dur) * pps;
+      var x0 = L.keyW + n.t * pps, x1 = L.keyW + (n.t + n.dur) * pps;
       var yTop = (L.hi - n.midi) * L.rowH;
       if (x >= x0 - 4 && x <= x1 + 4 && y >= yTop && y <= yTop + L.rowH) return { index: i, L: L, pps: pps, x: x, y: y };
     }
