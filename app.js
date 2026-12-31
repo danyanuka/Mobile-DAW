@@ -366,14 +366,40 @@
     sensRow.appendChild(less); sensRow.appendChild(norm); sensRow.appendChild(more);
     wrap.appendChild(sensRow);
 
+    var audioRow = h('div', 'bs-sens');
+    var includeAudio = true;
+    var audioChip = h('button', 'bs-mini on', 'audio in file');
+    audioChip.type = 'button';
+    audioChip.onclick = function () {
+      includeAudio = !includeAudio;
+      audioChip.classList.toggle('on', includeAudio);
+      audioChip.textContent = includeAudio ? 'audio in file' : 'no audio in file';
+    };
+    audioRow.appendChild(audioChip);
+    wrap.appendChild(audioRow);
+
     var save = h('div', 'bs-rowfoot');
-    var saveWav = h('button', 'bs-btn bs-compact', 'WAV');
-    saveWav.type = 'button';
-    saveWav.onclick = function () { self.exportTakeWav(); };
-    var saveJson = h('button', 'bs-btn bs-compact', 'JSON');
-    saveJson.type = 'button';
-    saveJson.onclick = function () { self.exportTakeJson(); };
-    save.appendChild(saveWav); save.appendChild(saveJson);
+    var saveProj = h('button', 'bs-btn bs-compact', 'Save project');
+    saveProj.type = 'button';
+    saveProj.onclick = function () { self.exportProject(includeAudio); };
+    var openProj = h('button', 'bs-btn bs-compact', 'Open project');
+    openProj.type = 'button';
+    var picker = document.createElement('input');
+    picker.type = 'file';
+    picker.accept = '.json,application/json';
+    picker.style.display = 'none';
+    picker.onchange = function () {
+      var f = picker.files && picker.files[0];
+      if (!f) return;
+      var rd = new FileReader();
+      rd.onload = function () { self.importProject(String(rd.result), f.name); };
+      rd.onerror = function () { self.toast('Could not read that file.'); };
+      rd.readAsText(f);
+      picker.value = '';
+    };
+    openProj.onclick = function () { picker.click(); };
+    save.appendChild(saveProj); save.appendChild(openProj);
+    save.appendChild(picker);
     wrap.appendChild(save);
 
     var foot = h('div', 'bs-rowfoot');
@@ -1660,6 +1686,38 @@
     return buf;
   };
 
+  function b64FromBytes(bytes) {
+    var out = '', chunk = 0x8000;
+    for (var i = 0; i < bytes.length; i += chunk) {
+      out += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(i + chunk, bytes.length)));
+    }
+    return btoa(out);
+  }
+
+  function bytesFromB64(b64) {
+    var bin = atob(b64), out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  /* our own writer only ever emits mono 16-bit PCM, so this reads that */
+  function wavToFloat(bytes) {
+    if (!bytes || bytes.length < 44) return null;
+    var dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    var off = 12, dataOff = -1, dataLen = 0;
+    while (off + 8 <= bytes.length) {
+      var id = String.fromCharCode(dv.getUint8(off), dv.getUint8(off + 1), dv.getUint8(off + 2), dv.getUint8(off + 3));
+      var len = dv.getUint32(off + 4, true);
+      if (id === 'data') { dataOff = off + 8; dataLen = len; break; }
+      off += 8 + len + (len % 2);
+    }
+    if (dataOff < 0) return null;
+    var n = Math.min(dataLen, bytes.length - dataOff) >> 1;
+    var out = new Float32Array(n);
+    for (var i = 0; i < n; i++) out[i] = dv.getInt16(dataOff + i * 2, true) / 32768;
+    return out;
+  }
+
   App.prototype.exportTakeWav = function () {
     var raw = this.rawSamples || this.samples;
     if (!raw || !raw.length) { this.toast('No recording to save.'); return; }
@@ -1700,6 +1758,218 @@
     };
     var blob = new Blob([JSON.stringify(out, null, 1)], { type: 'application/json' });
     this.downloadBlob(blob, 'beat-take-' + this.stamp() + '-analysis.json');
+  };
+
+  /* One file with everything needed to reopen the project on another device:
+     the grid, the lanes, every note (edits included), the take audio unless it
+     is stripped, and the analysis log that explains the result. */
+  App.prototype.projectData = function (includeAudio) {
+    var t = this.take;
+    if (!t) return null;
+    var a = this.analysis || {}, d = a.diag || {}, m = this.micInfo || {};
+    var raw = this.rawSamples || this.samples || null;
+    var bar = this.barLen(), ph = this.phase || 0;
+    var audio = null;
+    if (includeAudio && raw && raw.length) {
+      var wav = this.wavBytes(raw, this.sampleRate);
+      audio = {
+        mime: 'audio/wav',
+        sampleRate: this.sampleRate,
+        seconds: +(raw.length / this.sampleRate).toFixed(3),
+        base64: b64FromBytes(new Uint8Array(wav))
+      };
+    }
+    var lanes = [];
+    for (var li = 0; li < t.lanes; li++) {
+      lanes.push({ index: li, name: (t.names && t.names[li]) || ('lane ' + li), muted: !!this.mutes[li] });
+    }
+    var clips = [];
+    var counts = {};
+    for (var hi = 0; hi < t.hits.length; hi++) {
+      var hit = t.hits[hi];
+      var barIdx = Math.max(0, Math.floor((hit.t - ph) / bar + 1e-9));
+      var key = hit.lane + ':' + barIdx;
+      counts[key] = (counts[key] || 0) + 1;
+    }
+    for (var key2 in counts) {
+      if (!Object.prototype.hasOwnProperty.call(counts, key2)) continue;
+      var parts = key2.split(':');
+      var laneIdx = +parts[0];
+      clips.push({ lane: laneIdx, laneName: lanes[laneIdx] ? lanes[laneIdx].name : String(laneIdx), bar: +parts[1], notes: counts[key2] });
+    }
+    clips.sort(function (x, y) { return x.lane - y.lane || x.bar - y.bar; });
+    return {
+      format: 'beat-sketch-project',
+      version: 1,
+      savedAt: new Date().toISOString(),
+      grid: {
+        bpm: t.bpm,
+        beat: +t.beat.toFixed(5),
+        barSeconds: +bar.toFixed(5),
+        bars: Math.max(1, Math.round((t.duration - ph) / bar)),
+        division: this.gridDiv,
+        phase: +ph.toFixed(5),
+        loop: !!this.loop,
+        takeMuted: !!this.takeMute
+      },
+      lanes: lanes,
+      clips: clips,
+      notes: t.hits.map(function (hit) {
+        return {
+          t: +hit.t.toFixed(5),
+          lane: hit.lane,
+          strength: +(hit.strength || 0).toFixed(3),
+          free: !!hit.free
+        };
+      }),
+      take: {
+        duration: +t.duration.toFixed(5),
+        sampleRate: this.sampleRate,
+        seconds: raw ? +(raw.length / this.sampleRate).toFixed(3) : null,
+        audio: audio
+      },
+      analysis: {
+        diag: d || null,
+        thresholds: d.thresholds || null,
+        clusters: d.clusters || null,
+        dropped: d.dropped || [],
+        hits: t.hits.map(function (hit, i) {
+          var w = hit.why || {};
+          return {
+            note: i,
+            lane: hit.lane,
+            laneName: (t.names && t.names[hit.lane]) || String(hit.lane),
+            cluster: w.cluster == null ? null : w.cluster,
+            distanceToOwnCluster: w.dist == null ? null : w.dist,
+            distanceToNextCluster: w.nextDist == null ? null : w.nextDist,
+            nextClusterLane: w.nextLane == null ? null : w.nextLane,
+            margin: w.margin == null ? null : w.margin,
+            tail: hit.f && hit.f.tail != null ? +hit.f.tail.toFixed(3) : null,
+            flux: hit.f && hit.f.flux != null ? +hit.f.flux.toFixed(2) : null,
+            peak: hit.peak != null ? +hit.peak.toFixed(4) : null,
+            bands: hit.f && hit.f.bands ? hit.f.bands.map(function (v) { return +v.toFixed(1); }) : null
+          };
+        })
+      },
+      settings: {
+        sounds: this.k,
+        sensitivity: this.sens || 1.2,
+        metronome: !!this.metro,
+        metronomeBpm: this.metroBpm,
+        clicksRemoved: (this.clickOffsets || []).length
+      },
+      mic: {
+        attempts: this.micAttempts,
+        capture: this.captureKind,
+        contextRate: m.ctxRate || null,
+        settings: m.settings || null,
+        capabilities: m.caps || null
+      }
+    };
+  };
+
+  App.prototype.exportProject = function (includeAudio) {
+    var data = this.projectData(includeAudio);
+    if (!data) { this.toast('Nothing to save yet.'); return; }
+    var text = JSON.stringify(data);
+    var blob = new Blob([text], { type: 'application/json' });
+    var kb = Math.max(1, Math.round(text.length / 1024));
+    var hadAudio = !!(data.take && data.take.audio);
+    this.downloadBlob(blob, 'beat-sketch-' + this.stamp() + (hadAudio ? '' : '-no-audio') + '.json');
+    if (hadAudio) this.toast('Project saved: ' + kb + ' KB with the take audio inside.');
+    else if (includeAudio) this.toast('Project saved: ' + kb + ' KB. This project has no take audio to embed.');
+    else this.toast('Project saved: ' + kb + ' KB without the audio.');
+  };
+
+  App.prototype.importProject = function (text, name) {
+    var data;
+    try { data = JSON.parse(text); } catch (e) { this.toast('That file is not JSON, so it is not a project file.'); return false; }
+    if (!data || data.format !== 'beat-sketch-project') { this.toast('That is not a Beat Sketch project file.'); return false; }
+    if (!data.grid || !data.notes || !data.take) { this.toast('That project file is missing its grid, notes or take.'); return false; }
+    var lanes = data.lanes || [];
+    var laneCount = lanes.length || (data.settings && data.settings.sounds) || 3;
+    var names = [];
+    for (var i = 0; i < laneCount; i++) {
+      names.push(lanes[i] && lanes[i].name ? lanes[i].name : ('lane ' + i));
+    }
+    var notes = [];
+    for (var n = 0; n < data.notes.length; n++) {
+      var src = data.notes[n];
+      if (!src || typeof src.t !== 'number') continue;
+      notes.push({ t: src.t, lane: Math.max(0, Math.min(laneCount - 1, src.lane | 0)), strength: src.strength == null ? 0.7 : src.strength, free: !!src.free });
+    }
+    notes.sort(function (a, b) { return a.t - b.t; });
+
+    this.k = data.settings && data.settings.sounds ? data.settings.sounds : laneCount;
+    this.sens = (data.settings && data.settings.sensitivity) || 1.2;
+    this.gridDiv = (data.grid && data.grid.division) || 16;
+    this.loop = !(data.grid && data.grid.loop === false);
+    this.takeMute = data.grid ? !!data.grid.takeMuted : true;
+    this.phase = (data.grid && data.grid.phase) || 0;
+    this.sampleRate = (data.take && data.take.sampleRate) || 48000;
+    this.mutes = [];
+    for (var mi = 0; mi < laneCount; mi++) this.mutes[mi] = !!(lanes[mi] && lanes[mi].muted);
+
+    var samples = null;
+    if (data.take.audio && data.take.audio.base64) {
+      try { samples = wavToFloat(bytesFromB64(data.take.audio.base64)); } catch (e) { samples = null; }
+      if (data.take.audio.sampleRate) this.sampleRate = data.take.audio.sampleRate;
+    }
+    this.samples = samples;
+    this.rawSamples = samples ? samples.slice() : null;
+    this.takeBuffer = null;
+    if (samples && samples.length) {
+      try {
+        var ctx = this.audio();
+        this.takeBuffer = ctx.createBuffer(1, samples.length, this.sampleRate);
+        this.takeBuffer.getChannelData(0).set(samples);
+      } catch (e) { this.takeBuffer = null; }
+    }
+
+    var dur = data.take.duration || (notes.length ? notes[notes.length - 1].t + 0.5 : 2);
+    this.take = {
+      hits: notes,
+      bpm: data.grid.bpm || 100,
+      beat: data.grid.beat || 0.6,
+      lanes: laneCount,
+      names: names,
+      duration: dur
+    };
+    /* keep the saved analysis so a re-save carries the same reasoning */
+    var an = data.analysis || {};
+    var whyByNote = {};
+    if (an.hits && an.hits.length) {
+      for (var wi = 0; wi < an.hits.length; wi++) {
+        var wh = an.hits[wi];
+        if (!wh || wh.note == null) continue;
+        whyByNote[wh.note] = wh;
+      }
+    }
+    for (var ni = 0; ni < notes.length; ni++) {
+      var wh2 = whyByNote[ni];
+      if (wh2) {
+        notes[ni].why = {
+          cluster: wh2.cluster,
+          dist: wh2.distanceToOwnCluster,
+          nextDist: wh2.distanceToNextCluster,
+          nextLane: wh2.nextClusterLane,
+          margin: wh2.margin
+        };
+        notes[ni].f = { bands: wh2.bands, tail: wh2.tail, flux: wh2.flux };
+        if (wh2.peak != null) notes[ni].peak = wh2.peak;
+      }
+    }
+    this.analysis = { diag: an.diag || {}, hits: notes };
+
+    this.pb = { active: false, offset: 0, startAt: 0, ptr: 0, raf: 0, timer: 0 };
+    this.screen = 'result';
+    this.render();
+    var bits = [];
+    bits.push(notes.length + (notes.length === 1 ? ' note' : ' notes'));
+    bits.push(Math.max(1, Math.round((dur - this.phase) / this.barLen())) + ' bars');
+    bits.push(this.take.bpm + ' BPM');
+    this.toast('Opened ' + (name ? name : 'project') + ' · ' + bits.join(' · ') + (samples ? '' : ' (no audio inside)'));
+    return true;
   };
 
   /* A metronome click lands in the recording through the speaker. Notch out the

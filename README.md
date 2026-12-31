@@ -12,6 +12,18 @@ Live: https://danyanuka.github.io/Mobile-DAW/
 - `build.py` - inlines `src/dsp.js` and `src/app.js` into `page.html` and writes `index.html` (plus mirrors into `repo/`).
 - `index.html` - the built, self-contained page. This is what gets deployed.
 
+## Project file
+
+Save project writes one JSON file with everything needed to reopen the take on
+another device: grid and BPM, lanes (names, mutes), every note with its edits,
+the analysis log (per-hit cluster distances, band shapes, tail, flux, the
+thresholds used, and every candidate that was dropped and why), and the take
+audio as base64 WAV unless the `audio in file` chip is switched off.
+
+Open project reads that file back and restores the whole arrangement. A file
+saved without audio still restores the grid, lanes and notes; only the take
+waveform and the raw-audio playback are missing.
+
 ## Build and deploy
 
     python3 build.py

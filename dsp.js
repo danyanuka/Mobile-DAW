@@ -368,6 +368,24 @@
     }
     kk = live.length;
 
+    /* diagnostics: what each group's tone looks like, and how far each hit sat
+       from the group it landed in versus the next closest one */
+    var centroid = {};
+    for (var cl = 0; cl < live.length; cl++) {
+      var cid = live[cl], csum = new Array(dim).fill(0), ccnt = 0;
+      for (var ch = 0; ch < assign.length; ch++) {
+        if (assign[ch] !== cid) continue;
+        for (var cd = 0; cd < dim; cd++) csum[cd] += centred[ch][cd];
+        ccnt++;
+      }
+      centroid[cid] = csum.map(function (v) { return ccnt ? v / ccnt : 0; });
+    }
+    function distTo(a, b) {
+      var acc = 0;
+      for (var dd = 0; dd < dim; dd++) acc += Math.pow(a[dd] - b[dd], 2);
+      return Math.sqrt(acc / dim);
+    }
+
     var laneOf = {};
     function pick(scoreFn, exclude) {
       var bi = -1, bv = -Infinity;
@@ -401,6 +419,26 @@
       laneOf[pc] = 2; taken[pc] = true;
     }
 
+    var LANE_LABEL = ['kick', 'snare', 'hat', 'perc'];
+    var clusters = live.map(function (cid) {
+      var laneIdx = laneOf[cid], size = 0;
+      for (var q9 = 0; q9 < assign.length; q9++) if (assign[q9] === cid) size++;
+      return {
+        cluster: cid,
+        lane: laneIdx,
+        laneName: LANE_LABEL[laneIdx] || ('lane ' + laneIdx),
+        hits: size,
+        tone: {
+          low: +meanBands(cid, LOW).toFixed(2),
+          mid: +meanBands(cid, MID).toFixed(2),
+          high: +meanBands(cid, HIGH).toFixed(2),
+          rest: +meanBands(cid, REST).toFixed(2)
+        },
+        shape: meds[cid].map(function (v) { return +v.toFixed(2); })
+      };
+    });
+    clusters.sort(function (a, b) { return a.lane - b.lane; });
+
     /* onset times: the flux peak is a little late, so walk back along the attack */
     var midSOS = butterBandpassSOS(REFINE_MID[0], REFINE_MID[1], sr);
     var hiSOS = butterBandpassSOS(REFINE_HI[0], REFINE_HI[1], sr);
@@ -409,9 +447,19 @@
     var peakFlux = 0;
     for (var pf = 0; pf < P.length; pf++) peakFlux = Math.max(peakFlux, F[P[pf]]);
     var hits = [];
+    var dropped = [];
     for (var hi2 = 0; hi2 < P.length; hi2++) {
       var frame = P[hi2];
       var lane = laneOf[assign[hi2]];
+      var ownC = centroid[assign[hi2]];
+      var dOwn = ownC ? distTo(centred[hi2], ownC) : null;
+      var dNext = null, nextLane = null;
+      for (var ni = 0; ni < live.length; ni++) {
+        var otherC = live[ni];
+        if (otherC === assign[hi2]) continue;
+        var dOther = distTo(centred[hi2], centroid[otherC]);
+        if (dNext === null || dOther < dNext) { dNext = dOther; nextLane = laneOf[otherC]; }
+      }
       var bright = (lane === 2);
       var env = bright ? hiEnv : midEnv;
       var guess = (frame * hop + hop / 2) / sr;
@@ -446,18 +494,30 @@
         t: tOn,
         strength: peakFlux ? Math.min(1, F[frame] / peakFlux) : 0.5,
         lane: lane,
-        f: { bands: fet[hi2].slice(0, 12), tail: tail, flux: F[frame] }
+        f: { bands: fet[hi2].slice(0, 12), tail: tail, flux: F[frame] },
+        why: {
+          cluster: assign[hi2],
+          dist: dOwn == null ? null : +dOwn.toFixed(2),
+          nextLane: nextLane,
+          nextDist: dNext == null ? null : +dNext.toFixed(2),
+          margin: (dOwn == null || dNext == null) ? null : +(dNext - dOwn).toFixed(2)
+        }
       });
     }
     hits.sort(function (a, b) { return a.t - b.t; });
     /* the microphone opening makes a click in the first few milliseconds */
-    if (hits.length > 3 && hits[0].t < 0.05) hits.shift();
+    if (hits.length > 3 && hits[0].t < 0.05) {
+      dropped.push({ t: +hits[0].t.toFixed(3), reason: 'mic click in the first 50 ms' });
+      hits.shift();
+    }
     /* one sound should not come back as two: keep the stronger of a pair that
        lands within 50 ms of each other */
     var merged = [];
     for (var mh = 0; mh < hits.length; mh++) {
       var prevHit = merged[merged.length - 1];
       if (prevHit && hits[mh].t - prevHit.t < 0.05) {
+        var loser = hits[mh].strength > prevHit.strength ? prevHit : hits[mh];
+        dropped.push({ t: +loser.t.toFixed(3), reason: 'two peaks under 50 ms apart, kept the stronger' });
         if (hits[mh].strength > prevHit.strength) merged[merged.length - 1] = hits[mh];
         continue;
       }
@@ -474,7 +534,10 @@
         if (dt2 > 0.09) break;
         if (dt2 > 0.03) { nextIsHit = true; break; }
       }
-      if (!nextIsHit && hh.f.tail > 4 && hh.strength < 0.35) continue;
+      if (!nextIsHit && hh.f.tail > 4 && hh.strength < 0.35) {
+        dropped.push({ t: +hh.t.toFixed(3), reason: 'tail ' + hh.f.tail.toFixed(1) + ' above 4 and strength ' + hh.strength.toFixed(2) + ' below 0.35, read as a voice rather than a tap' });
+        continue;
+      }
       kept.push(hh);
     }
     if (kept.length >= Math.max(2, kk)) hits = kept;
@@ -496,7 +559,11 @@
       for (var rj = ri4 - 1; rj >= 0; rj--) {
         var gap2 = hits[ri4].t - hits[rj].t;
         if (gap2 > 0.13) break;
-        if (gap2 >= 0.04 && hits[rj].peak > hits[ri4].peak * 5) { drop = true; break; }
+        if (gap2 >= 0.04 && hits[rj].peak > hits[ri4].peak * 5) {
+          drop = true;
+          dropped.push({ t: +hits[ri4].t.toFixed(3), reason: 'ring echo ' + gap2.toFixed(3) + ' s after a hit ' + (hits[rj].peak / Math.max(1e-9, hits[ri4].peak)).toFixed(1) + ' times louder' });
+          break;
+        }
       }
       if (!drop) noRing.push(hits[ri4]);
     }
@@ -504,9 +571,29 @@
 
     var tempo = estimateTempo(hits);
     var ms = ((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - t0;
+    var thresholds = {
+      sensitivity: sens,
+      peakHeight: sensHeight,
+      peakProminence: sensProm,
+      peakMinDistanceFrames: 24,
+      hopSeconds: +(hop / sr).toFixed(5),
+      mergeWindowSeconds: 0.05,
+      voiceTailAbove: 4,
+      voiceStrengthBelow: 0.35,
+      ringGapSeconds: [0.04, 0.13],
+      ringQuieterBy: 5,
+      clusterMergeDistance: 7.5,
+      clusterDimensions: dim,
+      bands: NB,
+      bandEdgesHz: EDGES
+    };
     return {
       hits: hits, bpm: tempo.bpm, beat: tempo.beat, lanes: kk,
-      diag: { frames: frames, peaks: P.length, merged: merged.length, noRing: noRing.length, hits: hits.length, ms: Math.round(ms), hop: hop, bands: NB }
+      diag: {
+        frames: frames, peaks: P.length, merged: merged.length, noRing: noRing.length,
+        hits: hits.length, ms: Math.round(ms), hop: hop, bands: NB,
+        thresholds: thresholds, clusters: clusters, dropped: dropped
+      }
     };
   }
 
